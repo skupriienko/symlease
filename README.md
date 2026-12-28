@@ -27,15 +27,18 @@ See [Quick Python API](#quick-python-api) and [CLI Usage](#cli-usage) below, plu
 
 ## Competitive Comparison Matrix
 
-| Capability | `symlease` | Heavy Framework | Manual Scripts |
-| :--- | :--- | :--- | :--- |
-| Runtime dependencies | `0` (pure stdlib) | Heavy transitive tree | Ad-hoc |
-| Determinism & repeatability | Deterministic / reproducible | Nondeterministic / config-heavy | Fragile |
-| Safety & validation | Strict contracts + fallback | Partial | None |
-| Native acceleration | Optional `#![forbid(unsafe_code)]` Rust | Rarely | None |
-| Documentation standard | Reader-first (`ARCHITECTURE` + `COMPETITIVE_RESEARCH`) | Varies | Minimal |
+| Capability | `symlease` | `etcd` (`clientv3/concurrency`) | `Apache ZooKeeper` / Curator | `HashiCorp Consul` Sessions | `Redis` / `Redlock` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| AST signature vs body hash (`sig_sha256` / `body_sha256`) | Built-in (`Python` + `Rust`) | None (opaque KV keys) | None (znodes only) | None (opaque KV keys) | None (opaque keys) |
+| Cahill SSI `rw-antidependency` cycle detection | Built-in (`3-color DFS`) | None | None | None | None |
+| Zero-daemon local SQLite-WAL persistence | Built-in (`PRAGMA journal_mode=WAL`) | Requires Raft cluster | Requires JVM quorum | Requires Consul server | Requires Redis nodes |
+| Post-edit AST contract attestation (`verify_edit`) | Built-in (`LEASE_ESCALATION_REQUIRED`) | None | None | None | None |
+| Multi-node Raft / quorum consensus | Single-host only | Native Raft CP | Native Zab CP | Native Raft CP | Best-effort clock-based |
+| Built-in monotonic fencing tokens | Logical lease + `rw` edge | Native `CreateRevision` | Ephemeral sequential znode | Session `LockDelay` | None (Kleppmann critique) |
+| Runtime dependencies | `0` (pure stdlib) | Go Raft server | JVM + Curator | Go Consul agent | Redis C server + client |
+| Built-in Stdio MCP (`2024-11-05`) | 6 tools (`symlease-mcp`) | Separate | Separate | Separate | Separate |
 
-See [Competitive Research](docs/COMPETITIVE_RESEARCH.md) for primary sources.
+See [Competitive Research](docs/COMPETITIVE_RESEARCH.md) for primary sources, academic papers (Gray & Cheriton 1989, Cahill et al. SIGMOD 2008, CoAgent arXiv:2606.15376), and when to choose consensus clusters instead.
 
 ## When NOT to Use
 

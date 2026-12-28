@@ -1,90 +1,114 @@
-# Architecture: symlease
+# `symlease` Architecture
 
-`symlease` (`v0.1.0`) coordinates zero-copy concurrent edits across parallel coding agents using AST signature vs body hashing (`sig_sha256` vs `body_sha256`), a zero-daemon SQLite-WAL ledger, and a Pure Safe Rust (`#![forbid(unsafe_code)]`) iterative 3-color DFS cycle solver (`symlease-worker`).
+## Overview
 
-## Pipeline
+`symlease` is a zero-copy, zero-daemon symbol lease coordinator designed to prevent write-skew, signature breaks, and write-write collisions when multiple AI coding agents edit a shared working tree concurrently. Instead of cloning repositories into `N` heavy `git worktree` sandboxes or locking entire source files, `symlease` separates each declaration's public interface fingerprint (`sig_sha256`) from its private implementation body (`body_sha256`) and enforces Cahill Serializable Snapshot Isolation (`rw-antidependency` cycle blocking) over a local SQLite-WAL ledger.
 
-```text
-  Agent A (write_body)  /  Agent B (read + write_sig)
-        |
-        v
-  SymLeaseLedger (SQLite-WAL + TTL crash recovery)
-        |
-        +---> signatures.py (Python AST / Rust item extraction)
-        +---> symlease-worker (3-color DFS Cahill rw-cycle detector)
-        |
-        v
-  @@ALLOW / @@PASS  OR  @@CONFLICT (WAW / RAW / SSI_DANGEROUS_CYCLE)
-```
+The runtime has zero third-party Python dependencies (`dependencies = []` in `pyproject.toml`, Python 3.10+) and ships an optional Pure Safe Rust (`#![forbid(unsafe_code)]`, zero crates.io dependencies) worker (`symlease-worker`) for iterative 3-color DFS cycle detection and 64-bit FNV-1a signature hashing with an exact 1:1 pure-Python fallback (`symlease.rust_core.fallback`).
 
-## Parity & Safety
-
-- `symlease.rust_core.fallback` produces identical cycle witnesses when `symlease-worker` is absent.
-- Detailed specification: [docs/spec.md](spec.md), [docs/SPECIFICATION.md](SPECIFICATION.md), and [docs/ARCHITECTURE_AND_RATIONALE.md](ARCHITECTURE_AND_RATIONALE.md).
-
-# Architecture: symlease
-
-This document defines the dual-plane architecture, data flow, parity contract, operational invariants, and AIAG-VDA Failure Mode and Effects Analysis (FMEA) for `symlease`.
-
-## 1. System Overview
-
-`symlease` separates deterministic control-plane orchestration (zero-runtime-dependency Python `>=3.10`) from optional hot-path data-plane execution (Pure Safe Rust `#![forbid(unsafe_code)]` with exact pure-Python fallback).
-
-## 2. End-to-End Pipeline
+## Dual-Plane System Architecture
 
 ```text
-  Caller (CLI / Python API / Stdio MCP)
-                 |
-                 v
-  [Stage 1] Input Validation & Canonical Normalization
-                 |     - Strict type/schema validation
-                 |     - Control-byte & path-traversal guards
-                 v
-  [Stage 2] Deterministic Core Engine
-                 |---> Optional Pure Safe Rust Worker (#![forbid(unsafe_code)])
-                 |---> Pure-Python Reference Fallback (1:1 parity)
-                 v
-  [Stage 3] Structured Output & Verification Receipt
-                 |     - Deterministic JSON ordering
-                 |     - Reproducible exit codes (0 pass / non-zero fail)
-                 v
-  Downstream CI/CD Gate, Agent Harness, or Operator
+  Agent A (write_body: billing:price)        Agent B (read: billing:price, write_sig: billing:tax)
+                 |                                                    |
+                 v                                                    v
+  +-----------------------------------------------------------------------------------+
+  |                  Public Surface: CLI (symlease) | Python SDK | MCP                |
+  |        (symlease-mcp: 6 tools, Stdio JSON-RPC 2.0, protocolVersion 2024-11-05)    |
+  +-----------------------------------------+-----------------------------------------+
+                                            |
+                                            v
+  +-----------------------------------------------------------------------------------+
+  |                      SymLeaseLedger (Zero-Daemon SQLite-WAL)                      |
+  |    PRAGMA journal_mode=WAL, busy_timeout=5000  |  tables: leases, rw_edges        |
+  |    _prune_expired() TTL crash recovery  |  @@ALLOW / @@PASS / @@CONFLICT          |
+  +--------------------+----------------------------------------+---------------------+
+                       |                                        |
+                       v                                        v
+  +----------------------------------+    +-------------------------------------------+
+  |      signatures.py / AST         |    |        ssi.py + rust_core/                |
+  |  extract_symbol_signatures()     |    |  analyze_rw_antidependency_graph()        |
+  |  classify_source_delta()         |    |  detect_rw_cycles()                       |
+  |  Python ast + Rust fn/struct/    |    |  [symlease-worker Rust 3-color DFS]       |
+  |  trait/enum parsing              |    |  [1:1 fallback: rust_core.fallback]       |
+  +----------------------------------+    +-------------------------------------------+
 ```
 
-## 3. Dual-Plane Parity Contract
+## Module & Symbol Responsibilities
 
-1. **Zero mandatory runtime dependencies:** `pyproject.toml` keeps `dependencies = []` on the Python control plane.
-2. **Bit-for-bit fallback parity:** Whenever a Rust worker binary is absent or disabled, the pure-Python fallback returns semantically identical results for shared golden fixtures.
-3. **Fail-closed safety:** Invalid inputs, malformed payloads, or out-of-range parameters raise explicit typed errors or return non-zero exit codes rather than silently degrading.
-
-## 4. Verification Pyramid
-
-| Tier | Scope | Guarantee |
+| Module / Component | Key Symbols | Responsibility |
 | :--- | :--- | :--- |
-| Unit | Core functions, parsers, validators | Deterministic edge-case correctness |
-| Integration | CLI, API, MCP, and fallback paths | End-to-end contract parity |
-| Property | Randomized valid/invalid inputs | Idempotence & invariant preservation |
-| Security / Fuzz | Malformed / hostile inputs | Zero unhandled crashes or injections |
-| Documentation | `README.md` + `docs/*.md` | Reader-first accuracy & zero drift |
+| `symlease.signatures` | `extract_symbol_signatures()`, `classify_source_delta()` | Parses Python `ast` declarations (`def`, `async def`, `class`, methods, annotated globals) and Rust items (`fn`, `struct`, `trait`, `enum`), emitting independent `sig_sha256` and `body_sha256` digests. |
+| `symlease.ssi` | `analyze_rw_antidependency_graph()`, `detect_rw_cycles()` | Models directed `reader --rw--> sig_writer` antidependency edges and detects closed cycles (`T1 --rw--> T2 --rw--> T1`) representing Cahill SSI write-skew anomalies. |
+| `symlease.ledger` | `SymLeaseLedger`, `acquire()`, `verify_edit()`, `release()`, `status()` | SQLite-WAL coordinator enforcing `WAW_SYMBOL_COLLISION`, `RAW_SIGNATURE_BREAK`, `SSI_DANGEROUS_CYCLE`, and `LEASE_ESCALATION_REQUIRED` directives with TTL expiration. |
+| `symlease.rust_core` | `rust_core.fallback`, `symlease-worker` | Bridges JSON-over-stdio calls to the `#![forbid(unsafe_code)]` zero-crate Rust worker executing iterative 3-color DFS cycle detection and 64-bit FNV-1a hashing. |
+| `symlease.cli` | `main()` (`doctor`, `signatures`, `delta`, `acquire`, `verify-edit`, `cycles`, `status`, `release`) | Provides 8 deterministic CLI commands with `--json` output for orchestrators and CI pipelines. |
+| `symlease.mcp_server` | `symlease-mcp` | Exposes 6 bounded tools (`symlease_signatures`, `symlease_acquire`, `symlease_verify_edit`, `symlease_detect_cycles`, `symlease_lineage`, `symlease_doctor`) over stdio JSON-RPC 2.0. |
 
-## 5. AIAG-VDA Failure Mode & Effects Analysis (FMEA)
+## Lease Compatibility Matrix & Concurrency Modes
 
-| Failure Mode | Potential Effect | Root Cause | Severity | Mitigation | Verification |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Malformed input payload | Incorrect verdict or crash | Missing boundary check | High | Strict schema & type validation | Unit + fuzz tests |
-| Rust/Python plane drift | Divergent outputs | Unsynced edit in one plane | High | Shared golden-fixture parity tests | CI parity gate |
-| Worker binary missing | Slightly higher latency | Release crate not built | Low | Automatic pure-Python fallback | Fallback test |
-| Unbounded input size | Memory/CPU exhaustion | No ceiling on input | High | Explicit size limits & timeouts | Stress/edge test |
-| Non-deterministic ordering | Flaky CI receipts | Unsorted dicts/sets | Medium | Canonical sorted-key serialization | Property test |
-| Doc/API drift | Operator misuse | Undocumented flag change | Medium | Automated doc quality audit | `audit_doc_quality.py` |
+| Held Lease \ Requested Lease | `read` | `write_body` | `write_sig` |
+| :--- | :--- | :--- | :--- |
+| **`read`** | `DISJOINT_SERIALIZABLE` (allow) | `BODY_ONLY_PARALLEL` (allow) | Record `reader --rw--> writer`; reject if closed cycle (`SSI_DANGEROUS_CYCLE`) |
+| **`write_body`** | `BODY_ONLY_PARALLEL` (allow) | `WAW_SYMBOL_COLLISION` (reject) | `WAW_SYMBOL_COLLISION` (reject) |
+| **`write_sig`** | `RAW_SIGNATURE_BREAK` or `rw` edge (deferred SSI) | `WAW_SYMBOL_COLLISION` (reject) | `WAW_SYMBOL_COLLISION` (reject) |
 
-## 6. Operational Constraints
+## Conformance Profiles (A–D)
 
-- Local-first, offline-safe execution with no mandatory external SaaS calls.
-- Explicit exit codes and JSON output modes for CI/CD integration.
-- No `unsafe` Rust blocks and no hidden global mutable state.
+1. **Profile A (AST Signature & Delta Engine):** Python `ast` and Rust declaration hashing (`sig_sha256` vs `body_sha256`) and `classify_source_delta()` partitioning edits into unchanged, body-only, signature, added, and removed.
+2. **Profile B (Cahill SSI Cycle Solver):** Iterative 3-color DFS cycle detection over directed `rw-antidependency` graphs returning deterministic cycle witnesses.
+3. **Profile C (SQLite-WAL Lease Coordinator):** Full `SymLeaseLedger` lifecycle with `PRAGMA journal_mode=WAL`, `busy_timeout=5000`, `ttl_sec` crash recovery via `_prune_expired()`, and `@@ALLOW` / `@@PASS` / `@@CONFLICT` directives.
+4. **Profile D (Polyglot Worker & Tooling):** Pure Safe Rust `symlease-worker` parity, all 8 CLI subcommands, and the 6-tool stdio MCP server (`2024-11-05`).
 
-## 7. Related Documentation
+## Post-Edit Contract Attestation Flow
 
-- [README](../README.md)
-- [Competitive Research](COMPETITIVE_RESEARCH.md)
+```text
+  Before source (mod.py) + After source (mod.py)
+                      |
+                      v
+         classify_source_delta()
+                      |
+       +--------------+--------------+
+       v                             v
+  [body_only change]          [signature / added / removed]
+       |                             |
+       v                             v
+  Allowed under               Requires write_sig lease;
+  write_body lease            else @@CONFLICT reason=LEASE_ESCALATION_REQUIRED
+```
+
+## AIAG-VDA FMEA Table
+
+| Failure Mode | Potential Effect | Severity | Cause | Occurrence | Detection | Mitigation |
+| :--- | :--- | :---: | :--- | :---: | :--- | :--- |
+| Two agents modify same symbol concurrently | Lost update / corrupted file | 9 | Uncoordinated writes in shared tree | 4 | `acquire()` conflict check | Reject second writer with `WAW_SYMBOL_COLLISION` before disk write |
+| Write-skew across two interdependent symbols | Semantic breakage despite disjoint files | 9 | `T1` reads `alpha`/writes `beta`, `T2` reads `beta`/writes `alpha` | 3 | Iterative 3-color DFS (`detect_rw_cycles`) | Reject cycle-closing request with `SSI_DANGEROUS_CYCLE` |
+| Body-only agent silently alters public signature | Downstream caller `TypeError` / ABI mismatch | 8 | Agent exceeds `write_body` scope | 3 | `verify_edit()` AST delta | Emit `@@CONFLICT reason=LEASE_ESCALATION_REQUIRED` |
+| Crashed agent leaves orphaned lease | Deadlock blocking other workers | 7 | Process killed before `release()` | 3 | `expires_at` check in `_prune_expired()` | Automatic TTL pruning clears expired leases and incident `rw_edges` |
+| SQLite lock contention under burst acquires | Transient `database is locked` error | 5 | Simultaneous writers on one ledger file | 3 | SQLite busy handler | Enable `PRAGMA journal_mode=WAL` and `busy_timeout=5000` |
+| Rust worker binary missing on host | Subprocess launch failure | 4 | Package installed without Cargo toolchain | 4 | Worker probe in `rust_core` | Transparent 1:1 pure-Python fallback (`rust_core.fallback`) |
+
+## Operational Boundaries & Non-Goals
+
+- **No OS/Port/DB Side-Effect Isolation:** `symlease` governs static AST symbol contracts only; pair it with containers or isolated fixtures when concurrent agents mutate live network ports, databases, or external files.
+- **No Unstructured Prose / Binary Leasing:** Files without parseable Python or Rust AST declarations lack symbol boundaries; use file-level Bernstein partitioning (`concurrency-gate`) for Markdown, configs, or media.
+- **Single-Host Coordinator:** SQLite-WAL coordinates agents sharing one local filesystem. For multi-machine clusters requiring Raft linearizability, use `etcd`, `Apache ZooKeeper`, or `HashiCorp Consul`.
+
+## Verification Strategy
+
+- `tests/` enforces a 5-tier pyramid: `unit`, `integration`, `property` (Hypothesis), 300-seed `fuzz`, and `mutation` killers.
+- `tests/test_zero_leakage_and_examples.py` validates runnable scripts (`examples/01_quickstart.py`, `examples/02_real_world_pipeline.py`, `examples/03_edge_cases_and_benchmark.py`) and zero PII leakage.
+- `symlease doctor --json` verifies Python runtime, optional Pure Safe Rust worker availability, and 1:1 cycle witness parity.
+
+## SQLite-WAL Schema & TTL Recovery
+
+- `leases`: tracks `(symbol, agent_id, mode, sig_sha256, expires_at)` under `PRAGMA journal_mode=WAL` and `busy_timeout=5000`.
+- `rw_edges`: tracks directed `(reader_agent, writer_agent, symbol, expires_at)` antidependency edges for Cahill SSI cycle checks.
+- `_prune_expired()` executes opportunistically before every `acquire()` and `status()` call, removing expired leases and any incident `rw_edges` from crashed workers.
+
+## Rust Worker Parity Contract
+
+- The `symlease-worker` crate compiles with `#![forbid(unsafe_code)]` and zero crates.io dependencies.
+- Both `symlease-worker` and `symlease.rust_core.fallback` implement iterative 3-color DFS cycle detection and 64-bit FNV-1a signature hashing.
+- Cycle witnesses are returned in deterministic sorted order so parity tests assert exact equality between Rust and Python execution paths.
+- Communication uses line-delimited JSON over stdio (`shell=False`) with no temporary files or network sockets.
