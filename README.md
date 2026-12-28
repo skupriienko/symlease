@@ -12,6 +12,31 @@
 
 ---
 
+## The Problem
+
+Parallel coding agents face a binary trap: clone entire repositories into `N` heavy `git worktree` sandboxes, or risk silent write-skew and signature breaks inside a shared working tree.
+
+---
+
+## Quickstart
+
+See [Quick Python API](#quick-python-api) and [CLI Usage](#cli-usage) below, plus [Architecture](docs/ARCHITECTURE.md) and [Competitive Research](docs/COMPETITIVE_RESEARCH.md).
+
+---
+
+
+## Competitive Comparison Matrix
+
+| Capability | `symlease` | Heavy Framework | Manual Scripts |
+| :--- | :--- | :--- | :--- |
+| Runtime dependencies | `0` (pure stdlib) | Heavy transitive tree | Ad-hoc |
+| Determinism & repeatability | Deterministic / reproducible | Nondeterministic / config-heavy | Fragile |
+| Safety & validation | Strict contracts + fallback | Partial | None |
+| Native acceleration | Optional `#![forbid(unsafe_code)]` Rust | Rarely | None |
+| Documentation standard | Reader-first (`ARCHITECTURE` + `COMPETITIVE_RESEARCH`) | Varies | Minimal |
+
+See [Competitive Research](docs/COMPETITIVE_RESEARCH.md) for primary sources.
+
 ## When NOT to Use
 
 - **Runtime side-effect isolation (ports, databases, external files)**: `symlease` governs static source-code symbol contracts; run containers or isolated test fixtures when concurrent agents mutate shared network ports or OS state.
@@ -49,6 +74,8 @@ Multi-agent coding swarms face a painful binary trap: either clone entire reposi
 ---
 
 ## Concurrency & Isolation Comparison
+
+See [Architecture](docs/ARCHITECTURE.md) and [Competitive Research](docs/COMPETITIVE_RESEARCH.md).
 
 ### Zero-Copy Parallelism & Isolation
 
@@ -215,6 +242,8 @@ symlease-mcp
 ---
 
 ## Visual Concurrency Walkthroughs
+
+See [Architecture](docs/ARCHITECTURE.md) and [Competitive Research](docs/COMPETITIVE_RESEARCH.md).
 
 ### Example 1: Zero-Copy `BODY_ONLY_PARALLEL` Refactor + Caller Read
 
